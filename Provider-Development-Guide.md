@@ -2,7 +2,7 @@
 
 ## Overview
 
-Claude Versatile uses a provider abstraction layer that makes it straightforward to add new AI model integrations. This guide walks through the process of creating a custom provider from scratch.
+Claude Versatile uses a provider lifecycle framework (`defineProvider`) that makes it straightforward to add new AI model integrations. You declare a descriptor object with your provider's configuration and implement lifecycle hooks: the framework handles config loading, server creation, and startup automatically.
 
 There are two types of providers:
 
@@ -23,17 +23,40 @@ graph TB
         N3["Custom APIs"]
     end
 
-    Compatible -->|"Use built-in<br>OpenAICompletionProvider"| Done[Ready to use]
-    Native -->|"Implement<br>CompletionProvider interface"| Done
+    Compatible -->|"defineProvider type: openai<br>~25 lines"| Done[Ready to use]
+    Native -->|"defineProvider type: native<br>~35 lines"| Done
 
     style Compatible fill:#f0fdf4,stroke:#10b981
     style Native fill:#fef3c7,stroke:#f59e0b
     style Done fill:#6366f1,color:#fff
 ```
 
-**OpenAI-compatible providers** use the `openai` npm package and work with the built-in `OpenAICompletionProvider` and `OpenAIErrorMapper`. You only need to write config and a thin MCP Server entry point (about 50 lines).
+**OpenAI-compatible providers** use `defineProvider({type: "openai", ...})`. The framework handles config loading, env injection, OpenAI client creation, error mapping, and response formatting. You only implement `onRegisterTools` to define your MCP tool.
 
-**Native SDK providers** use their own client library and must implement the `CompletionProvider` interface directly. This gives full control over request/response handling.
+**Native SDK providers** use `defineProvider({type: "native", ...})`. You implement `onCreateClient` (to initialize your SDK) and `onRegisterTools` (to register tools). The framework still handles config loading and server startup.
+
+## Provider Lifecycle
+
+```mermaid
+flowchart LR
+    A["onLoadConfig"] --> B["onCreateClient"]
+    B --> C["onRegisterTools"]
+    C --> D["onServerReady"]
+
+    style A fill:#6366f1,color:#fff
+    style B fill:#f59e0b,color:#fff
+    style C fill:#10b981,color:#fff
+    style D fill:#94a3b8,color:#fff
+```
+
+Each phase has a default implementation. Override only what you need:
+
+| Phase | `type: "openai"` default | `type: "native"` default |
+|-------|--------------------------|--------------------------|
+| onLoadConfig | loadConfig + env injection | loadConfig (no env injection) |
+| onCreateClient | createClientFactory (lazy OpenAI client) | **Must override** |
+| onRegisterTools | **Must override** | **Must override** |
+| onServerReady | runServer + startServer | runServer + startServer |
 
 ## Interface Reference
 
@@ -51,126 +74,67 @@ interface BaseProviderConfig {
 }
 ```
 
-```mermaid
-classDiagram
-    class BaseProviderConfig {
-        +apiKey: string
-        +baseUrl: string
-        +defaultModel: string
-        +timeout: number
-        +maxRetries: number
-    }
+### OpenAIProviderContext
 
-    class CodexProviderConfig {
-    }
-
-    class GrokProviderConfig {
-    }
-
-    class TavilyProviderConfig {
-        +maxResults?: number
-        +searchDepth?: string
-    }
-
-    BaseProviderConfig <|-- CodexProviderConfig
-    BaseProviderConfig <|-- GrokProviderConfig
-    BaseProviderConfig <|-- TavilyProviderConfig
-
-    note for BaseProviderConfig "Shared fields for all providers"
-    note for TavilyProviderConfig "Extend with provider-specific fields"
-```
-
-### CompletionProvider
-
-The core interface for executing completion requests:
+Passed to `onRegisterTools` for OpenAI-compatible providers. Provides convenience methods:
 
 ```typescript
-interface CompletionProvider {
-    complete(request: CompletionRequest): Promise<CompletionResult>;
+interface OpenAIProviderContext {
+    defaultModel: string;      // Resolved default model name
+    requestTimeout: number;    // Resolved timeout in ms
+    serviceName: string;       // For error messages (e.g. "OpenAI", "Grok")
+    complete(opts): Promise<ToolResponse>;  // Full pipeline in one call
+    getClient(): OpenAI;       // Direct access to the OpenAI client
 }
 ```
 
-**CompletionRequest** fields:
-- `model`: Model identifier string
-- `messages`: Array of chat messages (OpenAI format)
-- `timeoutMs`: Optional per-call timeout override
-- `signal`: Optional AbortSignal for cancellation
-- `extra`: Optional pass-through parameters (temperature, max_tokens, etc.)
+`ctx.complete()` encapsulates: message building, `executeCompletion`, `formatUsageLine`, and `mapErrorToResponse`. Most OpenAI-compatible tools need only `return ctx.complete({...})`.
 
-**CompletionResult** fields:
-- `content`: The text response
-- `model`: Model identifier used
-- `toolCalls`: Optional array of function call results
-- `usage`: Optional token counts (promptTokens, completionTokens, totalTokens)
-
-### ErrorMapper
-
-Optional interface for custom error handling:
-
-```typescript
-interface ErrorMapper {
-    mapError(error: unknown, ctx: ErrorContext): ToolResponse;
-}
-```
-
-If not implemented, you can handle errors directly in your tool handler's catch block.
+For custom message building (e.g. Grok's default system prompt), use `ctx.getClient()` with `executeCompletion` directly.
 
 ## Step by Step Guide
 
-### Example: Adding a Tavily Search Provider
+### Adding an OpenAI-Compatible Provider (DeepSeek)
 
-This walkthrough creates a complete Tavily web search provider as a new package.
-
-### Step 1: Create the package directory
+#### Step 1: Create the package directory
 
 ```
-packages/tavily/
+packages/deepseek/
   package.json
   tsconfig.json
   src/
     index.ts
 ```
 
-### Step 2: Define the config interface
+#### Step 2: Define the config template
 
-In `packages/lib/src/config.ts`, add your provider config:
-
-```typescript
-export interface TavilyProviderConfig extends BaseProviderConfig {
-    maxResults?: number;
-    searchDepth?: string;
-}
-```
-
-Add a template entry:
+In `packages/lib/src/config.ts`, add a template entry:
 
 ```typescript
 export const TEMPLATES: Record<string, unknown> = {
     // ... existing entries
-    "tavily.agent.json": {
+    "deepseek.agent.json": {
         apiKey: "YOUR_API_KEY_HERE",
-        baseUrl: "https://api.tavily.com",
-        defaultModel: "tavily-search",
-        timeout: 30000,
-        maxRetries: 2,
-        maxResults: 10,
-        searchDepth: "basic",
+        baseUrl: "https://api.deepseek.com/v1",
+        defaultModel: "deepseek-chat",
+        timeout: 60000,
+        maxRetries: 3,
     },
 };
 ```
 
-### Step 3: Create package.json
+#### Step 3: Create package.json
 
 ```json
 {
-  "name": "claude-versatile-tavily",
+  "name": "claude-versatile-deepseek",
   "version": "0.2.0",
-  "description": "Tavily web search MCP Server for Claude Versatile",
+  "description": "DeepSeek MCP Server for Claude Versatile",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "claude-versatile-tavily": "./dist/index.js"
+    "claude-versatile-deepseek": "./dist/index.js"
   },
   "files": ["dist/"],
   "scripts": {
@@ -179,19 +143,13 @@ export const TEMPLATES: Record<string, unknown> = {
   "dependencies": {
     "@claude-versatile/lib": "*",
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "@tavily/core": "^0.6.0",
     "zod": "^3.24.0"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/Caishangqi/EnigmaClaudeVersatile",
-    "directory": "packages/tavily"
   },
   "license": "MIT"
 }
 ```
 
-### Step 4: Create tsconfig.json
+#### Step 4: Create tsconfig.json
 
 ```json
 {
@@ -204,110 +162,105 @@ export const TEMPLATES: Record<string, unknown> = {
 }
 ```
 
-### Step 5: Implement the MCP Server
+#### Step 5: Implement the MCP Server
 
-For a **native SDK provider** (Tavily uses its own SDK, not OpenAI-compatible):
+```typescript
+#!/usr/bin/env node
+
+import {z} from "zod";
+import {defineProvider} from "@claude-versatile/lib/provider.js";
+
+defineProvider({
+    type: "openai",
+    name: "deepseek",
+    version: "0.2.0",
+    serverLabel: "DeepSeek MCP Server",
+    configFile: "deepseek.agent.json",
+    envPrefix: "DEEPSEEK",
+    defaultBaseUrl: "https://api.deepseek.com/v1",
+    modelEnv: "DEEPSEEK_DEFAULT_MODEL",
+    timeoutEnv: "DEEPSEEK_REQUEST_TIMEOUT",
+    defaults: {model: "deepseek-chat", timeout: 60_000},
+    serviceName: "DeepSeek",
+
+    hooks: {
+        onRegisterTools(server, ctx) {
+            server.tool(
+                "deepseek_chat",
+                "Send a prompt to DeepSeek API and get a response.",
+                {
+                    prompt: z.string().min(1).max(100_000).describe("The prompt to send"),
+                    system_prompt: z.string().max(20_000).optional().describe("Optional system prompt"),
+                    model: z.string().default(ctx.defaultModel).describe(`Model (default: ${ctx.defaultModel})`),
+                },
+                async ({prompt, system_prompt, model}) => {
+                    return ctx.complete({model, prompt, system_prompt});
+                },
+            );
+        },
+    },
+});
+```
+
+That is the entire entry point. The framework handles config loading, env injection, client creation, error handling, and server startup.
+
+### Adding a Native SDK Provider (Tavily)
+
+For providers that use their own SDK (not OpenAI-compatible), use `type: "native"`:
 
 ```typescript
 #!/usr/bin/env node
 
 import {z} from "zod";
 import {tavily} from "@tavily/core";
-import {createServer, startServer, runServer} from "@claude-versatile/lib/bootstrap.js";
-import {loadConfig, configValue} from "@claude-versatile/lib/config.js";
-import type {TavilyProviderConfig} from "@claude-versatile/lib/config.js";
+import {defineProvider} from "@claude-versatile/lib/provider.js";
+import {configRequired, configValue} from "@claude-versatile/lib/config.js";
 
-const cfg = loadConfig<TavilyProviderConfig>("tavily.agent.json");
+let client: ReturnType<typeof tavily>;
 
-// Initialize Tavily client
-const apiKey = cfg.apiKey || process.env.TAVILY_API_KEY;
-if (!apiKey) throw new Error("TAVILY_API_KEY is not set");
-const client = tavily({apiKey});
+defineProvider({
+    type: "native",
+    name: "tavily",
+    version: "0.2.0",
+    serverLabel: "Tavily Search MCP Server",
+    configFile: "tavily.agent.json",
 
-const DEFAULT_MAX_RESULTS = configValue(cfg.maxResults, "TAVILY_MAX_RESULTS", 10);
-const DEFAULT_SEARCH_DEPTH = configValue(cfg.searchDepth, "TAVILY_SEARCH_DEPTH", "basic");
+    hooks: {
+        onCreateClient(cfg) {
+            const apiKey = configRequired(cfg.apiKey, "TAVILY_API_KEY", "Tavily API key");
+            client = tavily({apiKey});
+        },
+        onRegisterTools(server) {
+            const DEFAULT_MAX_RESULTS = 10;
+            const DEFAULT_SEARCH_DEPTH = "advanced";
 
-const server = createServer({name: "claude-versatile-tavily", version: "0.2.0"});
-
-server.tool(
-    "tavily_search",
-    "Search the web using Tavily for current information.",
-    {
-        query: z.string().min(1).max(10_000).describe("Search query"),
-        max_results: z.number().int().min(1).max(20).default(DEFAULT_MAX_RESULTS),
-        search_depth: z.enum(["basic", "advanced"]).default(DEFAULT_SEARCH_DEPTH),
+            server.tool(
+                "tavily_search",
+                "Search the web using Tavily for current information.",
+                {
+                    query: z.string().min(1).max(400).describe("Search query"),
+                    max_results: z.number().min(1).max(20).default(DEFAULT_MAX_RESULTS),
+                    search_depth: z.enum(["basic", "advanced"]).default(DEFAULT_SEARCH_DEPTH),
+                },
+                async ({query, max_results, search_depth}) => {
+                    try {
+                        const response = await client.search(query, {
+                            maxResults: max_results,
+                            searchDepth: search_depth,
+                        });
+                        const text = response.results
+                            .map((r, i) => `[${i + 1}] ${r.title}\n${r.url}\n${r.content}`)
+                            .join("\n\n");
+                        return {content: [{type: "text", text}]};
+                    } catch (error) {
+                        const msg = error instanceof Error ? error.message : String(error);
+                        return {content: [{type: "text", text: `Error: ${msg}`}], isError: true};
+                    }
+                },
+            );
+        },
     },
-    async ({query, max_results, search_depth}) => {
-        try {
-            const response = await client.search(query, {
-                maxResults: max_results,
-                searchDepth: search_depth,
-            });
-
-            const text = response.results
-                .map((r, i) => `[${i + 1}] ${r.title}\n${r.url}\n${r.content}`)
-                .join("\n\n");
-
-            return {content: [{type: "text", text}]};
-        } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
-            return {content: [{type: "text", text: `Error: ${msg}`}], isError: true};
-        }
-    },
-);
-
-runServer(() => startServer(server, "Tavily Search MCP Server"));
-```
-
-For an **OpenAI-compatible provider** (e.g., DeepSeek), the entry point is even simpler because you reuse the built-in completion and error handling:
-
-```typescript
-#!/usr/bin/env node
-
-import {z} from "zod";
-import {createClientFactory} from "@claude-versatile/lib/client.js";
-import {executeCompletion, formatUsageLine} from "@claude-versatile/lib/completion.js";
-import {mapErrorToResponse} from "@claude-versatile/lib/errors.js";
-import {createServer, startServer, runServer} from "@claude-versatile/lib/bootstrap.js";
-import {loadConfig, configValue} from "@claude-versatile/lib/config.js";
-import type {BaseProviderConfig} from "@claude-versatile/lib/config.js";
-
-const cfg = loadConfig<BaseProviderConfig>("deepseek.agent.json");
-
-if (cfg.apiKey && !process.env.DEEPSEEK_API_KEY) process.env.DEEPSEEK_API_KEY = cfg.apiKey;
-if (cfg.baseUrl && !process.env.DEEPSEEK_BASE_URL) process.env.DEEPSEEK_BASE_URL = cfg.baseUrl;
-
-const getClient = createClientFactory({
-    apiKeyEnv: "DEEPSEEK_API_KEY",
-    baseUrlEnv: "DEEPSEEK_BASE_URL",
-    defaultBaseUrl: "https://api.deepseek.com/v1",
-    maxRetries: cfg.maxRetries,
 });
-
-const DEFAULT_MODEL = configValue(cfg.defaultModel, "DEEPSEEK_DEFAULT_MODEL", "deepseek-chat");
-const REQUEST_TIMEOUT = configValue(cfg.timeout, "DEEPSEEK_REQUEST_TIMEOUT", 60_000);
-
-const server = createServer({name: "claude-versatile-deepseek", version: "0.2.0"});
-
-server.tool(
-    "deepseek_chat",
-    "Send a prompt to DeepSeek API.",
-    {
-        prompt: z.string().min(1).max(100_000),
-        model: z.string().default(DEFAULT_MODEL),
-    },
-    async ({prompt, model}) => {
-        try {
-            const messages = [{role: "user" as const, content: prompt}];
-            const result = await executeCompletion(getClient(), {model, messages}, REQUEST_TIMEOUT);
-            return {content: [{type: "text", text: result.content + formatUsageLine(result)}]};
-        } catch (error) {
-            return mapErrorToResponse(error, {serviceName: "DeepSeek", model});
-        }
-    },
-);
-
-runServer(() => startServer(server, "DeepSeek MCP Server"));
 ```
 
 ### Step 6: Register in the workspace
@@ -322,7 +275,7 @@ Add the package to the root `tsconfig.json` references:
     {"path": "packages/grok"},
     {"path": "packages/agent"},
     {"path": "packages/cli"},
-    {"path": "packages/tavily"}
+    {"path": "packages/deepseek"}
   ]
 }
 ```
@@ -340,26 +293,56 @@ npm test
 ```json
 {
   "mcpServers": {
-    "tavily": {
+    "deepseek": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "claude-versatile-tavily@latest"],
+      "args": ["-y", "claude-versatile-deepseek@latest"],
       "env": {}
     }
   }
 }
 ```
 
+## Advanced: Custom Lifecycle Hooks
+
+You can override any lifecycle phase for full control:
+
+```typescript
+defineProvider({
+    type: "openai",
+    name: "custom",
+    // ...
+    hooks: {
+        // Custom config loading
+        onLoadConfig(configFile) {
+            return {apiKey: process.env.MY_KEY, defaultModel: "my-model"};
+        },
+        // Custom client creation
+        onCreateClient(cfg) {
+            return () => new OpenAI({apiKey: cfg.apiKey, baseURL: "https://my-proxy.com/v1"});
+        },
+        onRegisterTools(server, ctx) {
+            // Register tools as usual
+        },
+        // Custom server startup
+        onServerReady(server, label) {
+            // Custom startup logic
+        },
+    },
+});
+```
+
 ## Code Examples
 
 ### Minimal CompletionProvider implementation
+
+For cases where you need to bypass `defineProvider` entirely:
 
 ```typescript
 import type {CompletionProvider, CompletionRequest, CompletionResult} from "@claude-versatile/lib";
 
 class MyProvider implements CompletionProvider {
     async complete(request: CompletionRequest): Promise<CompletionResult> {
-        // Call your API here
         const response = await fetch("https://my-api.com/chat", {
             method: "POST",
             headers: {"Content-Type": "application/json"},
@@ -382,38 +365,13 @@ class MyProvider implements CompletionProvider {
 }
 ```
 
-### Minimal ErrorMapper implementation
-
-```typescript
-import type {ErrorMapper, ErrorContext, ToolResponse} from "@claude-versatile/lib";
-
-class MyErrorMapper implements ErrorMapper {
-    mapError(error: unknown, ctx: ErrorContext): ToolResponse {
-        if (error instanceof Response && error.status === 429) {
-            return {
-                content: [{type: "text", text: `${ctx.serviceName} rate limit exceeded.`}],
-                isError: true,
-            };
-        }
-
-        const msg = error instanceof Error ? error.message : String(error);
-        return {
-            content: [{type: "text", text: `${ctx.serviceName} error: ${msg}`}],
-            isError: true,
-        };
-    }
-}
-```
-
 ## Checklist
 
 When adding a new provider, make sure you have:
 
-1. Config interface extending `BaseProviderConfig` (in `packages/lib/src/config.ts`)
-2. Template entry in `TEMPLATES` (in `packages/lib/src/config.ts`)
-3. Package directory under `packages/` with `package.json`, `tsconfig.json`, `src/index.ts`
-4. MCP Server entry point using `createServer` + `startServer` + `runServer` from shared lib
-5. Reference added to root `tsconfig.json`
-6. Export added to `packages/lib/src/index.ts` if new types were added
-7. Build passes: `npm run build`
-8. Tests pass: `npm test`
+1. Template entry in `TEMPLATES` (in `packages/lib/src/config.ts`)
+2. Package directory under `packages/` with `package.json`, `tsconfig.json`, `src/index.ts`
+3. Entry point using `defineProvider()` from `@claude-versatile/lib/provider.js`
+4. Reference added to root `tsconfig.json`
+5. Build passes: `npm run build`
+6. Tests pass: `npm test`

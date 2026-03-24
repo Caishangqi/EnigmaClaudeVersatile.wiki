@@ -18,5 +18,8 @@
 
 **[Provider Development Guide](Provider-Development-Guide)**
 - [Overview](Provider-Development-Guide#overview)
-- [Step by Step](Provider-Development-Guide#step-by-step-guide)
-- [Code Examples](Provider-Development-Guide#code-examples)
+- [Provider Lifecycle](Provider-Development-Guide#provider-lifecycle)
+- [OpenAI-Compatible](Provider-Development-Guide#adding-an-openai-compatible-provider-deepseek)
+- [Native SDK](Provider-Development-Guide#adding-a-native-sdk-provider-tavily)
+- [Advanced Hooks](Provider-Development-Guide#advanced-custom-lifecycle-hooks)
+- [Checklist](Provider-Development-Guide#checklist)

@@ -75,11 +75,13 @@ Settings for the Agent MCP Server behavior (not a provider config).
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `defaultModel` | string | `gpt-4o` | Default LLM for agent reasoning |
-| `maxIterations` | number | `20` | Max ReAct loop iterations per task |
+| `maxIterations` | number | `20` | Max ReAct loop iterations per task. When `autoMode=true`, serves as hard safety cap (minimum 50) |
 | `maxTimeMs` | number | `300000` | Total task timeout (5 minutes) |
 | `singleCallTimeout` | number | `120000` | Per-LLM-call timeout (2 minutes) |
+| `autoMode` | boolean | `true` | Enable adaptive iteration control (L1 complexity estimation + L2 repetition/token controls) |
+| `maxTokenBudget` | number | `100000` | Maximum cumulative token budget. 0 = unlimited. Only enforced when `autoMode=true` |
 
-Environment variable fallbacks: `AGENT_DEFAULT_MODEL`, `AGENT_MAX_ITERATIONS`, `AGENT_MAX_TIME_MS`, `AGENT_SINGLE_CALL_TIMEOUT`
+Environment variable fallbacks: `AGENT_DEFAULT_MODEL`, `AGENT_MAX_ITERATIONS`, `AGENT_MAX_TIME_MS`, `AGENT_SINGLE_CALL_TIMEOUT`, `AGENT_AUTO_MODE`, `AGENT_MAX_TOKEN_BUDGET`
 
 The Agent reads API keys from `codex.agent.json` and `grok.agent.json` to pass to its Worker process. It routes to the correct provider based on model name prefix: `grok-*` uses Grok keys, everything else uses OpenAI keys.
 

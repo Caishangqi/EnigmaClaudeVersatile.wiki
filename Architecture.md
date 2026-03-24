@@ -68,14 +68,21 @@ sequenceDiagram
     participant W as Worker Process
     participant LLM as External LLM
 
-    C->>M: agent_execute(goal, model)
+    C->>M: agent_execute(goal, model, autoMode)
     M->>W: fork() + IPC: start
 
-    loop ReAct Loop (max N iterations)
+    opt autoMode=true
+        W->>LLM: Prompt with goal + plan tool
+        LLM-->>W: tool_calls: [plan(estimated_steps, plan)]
+        W->>W: Set effectiveMax = min(estimated*1.5, hardCap)
+    end
+
+    loop ReAct Loop (until done or limits reached)
         W->>LLM: Prompt with goal + context + tool definitions
         LLM-->>W: tool_calls: [read_file, search_pattern, ...]
         W->>W: Execute read-only tools
         W->>W: Update context (sliding window + summary)
+        W->>W: Check: iterations, token budget, repetition
         W->>M: IPC: status update
 
         alt LLM calls "done" tool
@@ -88,14 +95,24 @@ sequenceDiagram
 
 Design decisions:
 - **Child process isolation**: Worker crash does not affect the MCP Server
-- **Read-only tools**: `read_file`, `list_dir`, `search_pattern`, `done`. No write operations.
+- **Read-only tools**: `read_file`, `list_dir`, `search_pattern`, `plan`, `done`. No write operations.
 - **OpenAI function calling**: Tool invocation uses the `tools` parameter and `tool_calls` response, not hand-written XML/JSON. This is critical for reasoning models (gpt-5.4, o1, o3) where the `content` field is unreliable.
 - **Context management**: Sliding window with automatic summarization prevents token explosion
-- **Multi-model support**: The `model` parameter selects which LLM drives the reasoning loop (gpt-5.4, grok-4, etc.)
+- **Adaptive iteration control (autoMode)**: Three-layer termination system. L1: Agent calls `plan` tool first to estimate complexity, Planner sets `effectiveMax = min(ceil(estimated * 1.5), hardCap)`. L2: Repetition detection (consecutive identical tool calls trigger redirect, forced termination after 2 redirects) + token budget (`maxTokenBudget`, default 100k). All termination conditions (iterations/tokens/repetition/time/abort/done) run concurrently — first to trigger wins.
+- **Planner decoupled from SDK**: The Planner depends on the `CompletionProvider` interface, not the OpenAI SDK directly. Future non-OpenAI adapters (Gemini, etc.) can plug in without changing Planner code.
+- **Data-driven model routing**: The Agent uses a route table (`MODEL_ROUTES` in `lib/config.ts`) to resolve model name prefixes to API credentials. Adding a new model provider requires one entry in the route table — no code changes in the Agent itself.
+
+```typescript
+// Example: MODEL_ROUTES
+[
+  { prefix: "grok",  configFile: "grok.agent.json",  apiKeyEnv: "GROK_API_KEY",   baseUrlEnv: "GROK_BASE_URL" },
+  { prefix: "",      configFile: "codex.agent.json",  apiKeyEnv: "OPENAI_API_KEY", baseUrlEnv: "OPENAI_BASE_URL" },  // default fallback
+]
+```
 
 ## Provider Abstraction
 
-The shared library (`@claude-versatile/lib`) defines two core interfaces that decouple MCP Servers from specific API implementations:
+The shared library (`@claude-versatile/lib`) provides two layers of abstraction: core interfaces for decoupling from specific APIs, and a lifecycle framework (`defineProvider()`) for rapid MCP Server development.
 
 ```mermaid
 classDiagram
@@ -136,6 +153,46 @@ classDiagram
 - `toolCalls`: Optional function calling results (for Agent use)
 - `usage`: Token counts (prompt, completion, total)
 
+### defineProvider() Lifecycle Framework
+
+For MCP Server authors, `defineProvider()` eliminates boilerplate by providing a declarative lifecycle:
+
+```
+onLoadConfig → onCreateClient → onRegisterTools → onServerReady
+```
+
+Two provider types are supported:
+
+| Phase | `type: "openai"` default | `type: "native"` default |
+|-------|--------------------------|--------------------------|
+| onLoadConfig | loadConfig + env injection | loadConfig (no env injection) |
+| onCreateClient | createClientFactory (lazy OpenAI client) | **must override** |
+| onRegisterTools | **must override** | **must override** |
+| onServerReady | runServer + startServer | runServer + startServer |
+
+OpenAI-compatible providers get a `ctx` object with `ctx.complete()` — a convenience method that encapsulates message building, completion execution, usage formatting, and error mapping in one call.
+
+See the [Provider Development Guide](Provider-Development-Guide) for full examples.
+
+### Data-Driven Model Routing (Agent)
+
+The Agent resolves model names to API credentials via `MODEL_ROUTES` — a route table in `lib/config.ts`. Each entry maps a model prefix to its config file and environment variable names:
+
+```mermaid
+graph LR
+    M[model name] --> R{MODEL_ROUTES}
+    R -->|"grok-*"| G[grok.agent.json<br>GROK_API_KEY]
+    R -->|"default"| O[codex.agent.json<br>OPENAI_API_KEY]
+    G --> P[CompletionProvider]
+    O --> P
+    P --> Planner
+
+    style R fill:#fef3c7,stroke:#f59e0b
+    style P fill:#dbeafe,stroke:#3b82f6
+```
+
+Adding a new model provider (e.g., DeepSeek) requires one entry in the route table. The Worker's `createProviderFromEnv()` uses `resolveModelRoute()` to find the correct API key and base URL, then creates an `OpenAICompletionProvider`. The Planner never sees provider-specific details.
+
 See the [Provider Development Guide](Provider-Development-Guide) for implementation details.
 
 ## Project Structure
@@ -143,9 +200,9 @@ See the [Provider Development Guide](Provider-Development-Guide) for implementat
 ```
 ClaudeVersatile/
   packages/
-    lib/          Shared library: types, config, client, completion, errors, bootstrap
-    codex/        Codex MCP Server (claude-versatile-codex)
-    grok/         Grok MCP Server (claude-versatile-grok)
+    lib/          Shared library: types, config, client, completion, errors, bootstrap, provider
+    codex/        Codex MCP Server (claude-versatile-codex) — uses defineProvider()
+    grok/         Grok MCP Server (claude-versatile-grok) — uses defineProvider()
     agent/        Agent MCP Server + Worker + Planner + Tools
     cli/          CLI init command (claude-versatile)
   skills/         Skill files for npm distribution
